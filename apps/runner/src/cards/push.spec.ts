@@ -6,7 +6,10 @@ import {
   cardDraftPullRequest,
   cardPullRequestBody,
 } from '@nautelle/shared';
-import type { CardCollectArgs } from '@nautelle/shared/protocol';
+import {
+  type CardCollectArgs,
+  CHANGED_PATHS_MAX,
+} from '@nautelle/shared/protocol';
 import { CommandFailure } from '../commands/failure';
 import { REAL_PROCESS_TIMEOUT_MS } from '../testing/projects';
 import {
@@ -108,6 +111,84 @@ describe('push and draft PR (#359 D1)', () => {
     ).toEqual([amended, first]);
   });
 
+  /**
+   * C-419: GitHub's "Update branch" — a base commit lands on origin/main, and
+   * a merge of it into the pushed branch lands on origin/<branch>.
+   */
+  const githubUpdatesBranch = async (
+    f: Awaited<ReturnType<typeof setup>>['f'],
+    files: Record<string, string>,
+  ) => {
+    const gh = join(f.ws, 'github');
+    await f.run(f.root, 'worktree', 'add', '-q', '-b', 'gh-base', gh, 'main');
+    f.write(gh, files);
+    await f.commitAll(gh, 'chore: base moves on');
+    await f.run(gh, 'push', '-q', 'origin', 'gh-base:main');
+    await f.run(gh, 'checkout', '-q', '--detach', `origin/${BRANCH}`);
+    await f.run(gh, 'merge', '-q', '--no-edit', 'gh-base');
+    await f.run(gh, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
+    return f.run(gh, 'rev-parse', 'HEAD');
+  };
+
+  it("folds GitHub's Update branch merge into the local commits and pushes a merge (C-419)", async () => {
+    const { f, record, deps, originHead, head } = await setup();
+    f.write(record.worktree, { 'a.txt': 'a\n' });
+    const first = await f.commitAll(record.worktree, 'feat: a');
+    await pushCardHead(deps, record);
+    const updated = await githubUpdatesBranch(f, { 'base.txt': 'base\n' });
+    f.write(record.worktree, { 'b.txt': 'b\n' });
+    const second = await f.commitAll(record.worktree, 'feat: b');
+
+    const step = await pushCardHead(deps, { ...record, pushedHead: first });
+
+    expect(step?.pushed).toBe(true);
+    expect(await originHead()).toBe(await head());
+    expect(
+      (await f.run(record.worktree, 'log', '-1', '--format=%P', 'HEAD')).split(
+        ' ',
+      ),
+    ).toEqual([second, updated]);
+  });
+
+  it('a conflicting Update branch merge is aborted and raises branch_diverged (C-419)', async () => {
+    const { f, record, deps, originHead, head } = await setup();
+    f.write(record.worktree, { 'a.txt': 'a\n' });
+    const first = await f.commitAll(record.worktree, 'feat: a');
+    await pushCardHead(deps, record);
+    const updated = await githubUpdatesBranch(f, { 'c.txt': 'base\n' });
+    f.write(record.worktree, { 'c.txt': 'mine\n' });
+    const second = await f.commitAll(record.worktree, 'feat: mine');
+
+    await expect(
+      pushCardHead(deps, { ...record, pushedHead: first }),
+    ).rejects.toThrow(updated.slice(0, 8));
+
+    expect(await head()).toBe(second);
+    expect(await originHead()).toBe(updated);
+    expect(await f.run(record.worktree, 'status', '--porcelain')).toBe('');
+  });
+
+  it('foreign commits on the remote branch still raise branch_diverged (C-419)', async () => {
+    const { f, record, deps, originHead } = await setup();
+    f.write(record.worktree, { 'a.txt': 'a\n' });
+    const first = await f.commitAll(record.worktree, 'feat: a');
+    await pushCardHead(deps, record);
+    const other = join(f.ws, 'other');
+    await f.run(f.root, 'worktree', 'add', '-q', '-b', 'other', other, 'main');
+    f.write(other, { 'x.txt': 'x\n' });
+    await f.commitAll(other, 'feat: x');
+    await f.run(other, 'merge', '-q', '--no-edit', first);
+    await f.run(other, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
+    const foreign = await f.run(other, 'rev-parse', 'HEAD');
+    f.write(record.worktree, { 'b.txt': 'b\n' });
+    await f.commitAll(record.worktree, 'feat: b');
+
+    await expect(
+      pushCardHead(deps, { ...record, pushedHead: first }),
+    ).rejects.toThrow(foreign.slice(0, 8));
+    expect(await originHead()).toBe(foreign);
+  });
+
   it('nothing ahead of the base: nothing is pushed or opened', async () => {
     const { f, record, deps, originHead } = await setup();
     expect(await pushCardHead(deps, record)).toBeNull();
@@ -125,6 +206,7 @@ describe('push and draft PR (#359 D1)', () => {
       headSha: await head(),
       pushed: true,
       protectedPaths: [],
+      changedPaths: ['docs/specs/card-12-export-csv.md'],
       ahead: 1,
       pr: {
         number: 7,
@@ -311,6 +393,35 @@ describe('branch policy and protected paths (C-148)', () => {
 
     const result = await collectCard(deps, record, collectArgs);
     expect(result.protectedPaths).toContain('.woodpecker/pipeline.yml');
+  });
+
+  it('caps the changed paths at CHANGED_PATHS_MAX, keeping the sorted first ones (C-501)', async () => {
+    const { f, record, deps } = await setup();
+    const files: Record<string, string> = {};
+    for (let i = 0; i < CHANGED_PATHS_MAX + 5; i += 1) {
+      files[`bulk/f${String(i).padStart(4, '0')}.txt`] = `${i}\n`;
+    }
+    f.write(record.worktree, files);
+    await f.commitAll(record.worktree, 'feat: bulk');
+    const step = await pushCardHead(deps, record);
+    expect(step?.changedPaths).toHaveLength(CHANGED_PATHS_MAX);
+    expect(step?.changedPaths?.[0]).toBe('bulk/f0000.txt');
+  });
+
+  it('reports every changed path, sorted, with the push and the collect (C-501)', async () => {
+    const { f, record, deps, collectArgs } = await setup();
+    f.write(record.worktree, {
+      'src/b.ts': 'export const b = 1;\n',
+      '.woodpecker/pipeline.yml': 'steps: []\n',
+      'src/a.ts': 'export const a = 1;\n',
+    });
+    await f.commitAll(record.worktree, 'feat: a');
+    const step = await pushCardHead(deps, record);
+    const all = ['.woodpecker/pipeline.yml', 'src/a.ts', 'src/b.ts'];
+    expect(step?.changedPaths).toEqual(all);
+
+    const result = await collectCard(deps, record, collectArgs);
+    expect(result.changedPaths).toEqual(all);
   });
 });
 

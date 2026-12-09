@@ -6,6 +6,7 @@ import {
   CARD_RECOMMENDABLE_MODELS,
   DESIGN_COMMENT_MAX,
   ESCALATE_CARD_TOOL,
+  LABELS_PER_CARD_MAX,
   REVIEW_FINDING_BODY_MAX,
   REVIEW_FINDING_SEVERITIES,
   REVIEW_FINDING_TITLE_MAX,
@@ -31,6 +32,7 @@ import {
   LOCAL_STACK_STAGE_TITLE_MAX,
   LOCAL_STACK_STAGES_MAX,
   LOCAL_STACK_TITLE_MAX,
+  LOCAL_WORK_CARD_KINDS,
   type LocalMethodName,
 } from '@nautelle/shared/protocol';
 import { z } from 'zod';
@@ -216,14 +218,15 @@ export const MCP_TOOLS = [
       args: z
         .record(z.string(), z.unknown())
         .describe(
-          'orchestrator_start: {mode?: "start"|"next"}; orchestrator_stop: {}; pr_approve: {pr: number}; tool_use: {toolName: string}; card_accept: {card: number, merge?: boolean} — merge also merges the card’s pull request while it is open.',
+          'orchestrator_start: {mode?: "start"|"next"}; orchestrator_stop: {}; pr_approve: {pr: number}; tool_use: {toolName: string}; card_accept: {card: number, merge?: boolean} — merge also merges the card’s pull request while it is open, at the head it has when you ask: if the pull request moves before the approval, nothing is merged and action_status shows result {error: "head_moved", headSha} — ask again.',
         ),
       summary: z.string().min(1).max(ACTION_REQUEST_SUMMARY_MAX),
     },
   },
   {
     name: 'action_status',
-    description: 'The state of an action request made with request_action.',
+    description:
+      'The state of an action request made with request_action, and its result once it ran (why it failed, when it did).',
     method: 'action.status',
     input: { id: z.string().min(1).max(64) },
   },
@@ -249,7 +252,7 @@ export const MCP_TOOLS = [
   {
     name: 'board_list',
     description:
-      'The Board of this project: its settings (merge policy, maxRunning, active rounds), the cards in board order, with number, title, kind, column, running round, pull request state and CI state, and the stacks, with number, title, stages and their card numbers, design status and run. Optional column filter. Read tool: any session of the project may call it.',
+      'The Board of this project: its settings (merge policy, maxRunning, active rounds), the cards in board order, with number, title, kind, column, labels (name and source), running round, pull request state and CI state, and the stacks, with number, title, stages and their card numbers, design status and run. Optional column filter. Read tool: any session of the project may call it.',
     method: 'board.list',
     untrusted: true,
     input: {
@@ -262,7 +265,7 @@ export const MCP_TOOLS = [
   {
     name: 'board_card',
     description:
-      'One board card in full: body, dependencies, a summary of its rounds, pull request, CI and the question its session is waiting on, if any. Read tool: any session of the project may call it.',
+      'One board card in full: body, labels (name and source), dependencies, a summary of its rounds, pull request, CI and the question its session is waiting on, if any. Read tool: any session of the project may call it.',
     method: 'board.card',
     untrusted: true,
     input: { card: cardNumber },
@@ -285,7 +288,7 @@ export const MCP_TOOLS = [
         .max(LOCAL_BOARD_WAIT_CARDS_MAX)
         .optional()
         .describe(
-          'Only these cards; default every card outside Inbox and Completed.',
+          'Only these cards; default every card outside Suggestions and Completed.',
         ),
       timeoutSec: z
         .number()
@@ -300,7 +303,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'card_create',
-    description: `Create a board card. On the person’s explicit request it goes to the top of To Do; with candidate: true (a card you propose on your own) it goes to the Inbox. ${MANUAL_ONLY}`,
+    description: `Create a board card. On the person’s explicit request it goes to the top of To Do; with candidate: true (a card you propose on your own) it goes to Suggestions. ${MANUAL_ONLY}`,
     method: 'card.create',
     input: {
       title: z
@@ -318,7 +321,14 @@ export const MCP_TOOLS = [
       candidate: z
         .boolean()
         .optional()
-        .describe('True to put the card in the Inbox as a proposal.'),
+        .describe('True to put the card in Suggestions as a proposal.'),
+      labels: z
+        .array(z.string().trim().min(1).max(32))
+        .max(LABELS_PER_CARD_MAX)
+        .optional()
+        .describe(
+          'Names of the project’s labels, e.g. ["frontend"]; a person’s choice, so no label is suggested after. An unknown name is refused label_unknown with the project’s names.',
+        ),
     },
   },
   {
@@ -409,14 +419,14 @@ export const MCP_TOOLS = [
         .optional()
         .describe('What is being done and why; markdown.'),
       kind: z
-        .enum(LOCAL_CARD_KINDS)
+        .enum(LOCAL_WORK_CARD_KINDS)
         .optional()
         .describe('feature or bug, only when it is obvious.'),
     },
   },
   {
     name: 'stack_create',
-    description: `Group board cards into a new stack with its stages, in one call: every card of a stage runs after every card of the stage before. A card in the Inbox, in a stack already or not of this project is refused stack_refused, a stage order that closes a dependency cycle dependency_cycle — and nothing is made. With design: true no card of the stack runs until its shared design is approved (stack_design). ${MANUAL_ONLY}`,
+    description: `Group board cards into a new stack with its stages, in one call: every card of a stage runs after every card of the stage before. A card in Suggestions, in a stack already or not of this project is refused stack_refused, a stage order that closes a dependency cycle dependency_cycle — and nothing is made. With design: true no card of the stack runs until its shared design is approved (stack_design). ${MANUAL_ONLY}`,
     method: 'stack.create',
     untrusted: true,
     input: {
@@ -515,7 +525,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'card_depend',
-    description: `Make a card run after another (dependsOn). A link that closes a cycle is refused dependency_cycle; an Inbox card or a number that is no card invalid_dependency. ${MANUAL_ONLY}`,
+    description: `Make a card run after another (dependsOn). A link that closes a cycle is refused dependency_cycle; a card in Suggestions or a number that is no card invalid_dependency. ${MANUAL_ONLY}`,
     method: 'card.depend',
     input: { card: cardNumber, dependsOn: cardNumber },
   },

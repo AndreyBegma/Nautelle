@@ -25,6 +25,8 @@ import {
   type CardPrTarget,
   type CardRoundView,
   isActiveRoundPhase,
+  openDependencies,
+  WORK_CARD_KINDS,
 } from '@nautelle/shared';
 import { ExternalLink, Move, Zap } from 'lucide-react';
 import NextLink from 'next/link';
@@ -128,6 +130,7 @@ import { SavedBadge } from '../token-saver/saved-badge';
 import { CardDependenciesSection } from './card-dependencies';
 import { CardDescription } from './card-description';
 import { ApproveRunLink, CardDesignSection } from './card-design';
+import { CardLabels } from './card-labels';
 import {
   AutoCollectToggle,
   AutoRunSection,
@@ -153,6 +156,7 @@ import { useCardMove } from './use-card-move';
 const KIND_LABEL: Record<BoardCardKind, string> = {
   feature: 'Feature',
   bug: 'Bug',
+  analysis: 'Analysis',
 };
 
 /** The terminal button's state: offered, or disabled with the reason (D11). */
@@ -309,6 +313,24 @@ function roundItems(
       ),
     };
   });
+}
+
+/**
+ * C-443: what the tracked session's saving is made of. A terminal card has no
+ * round to list its filters on, so the sheet shows them here.
+ */
+export function TrackedSessionFilters({
+  card,
+}: {
+  card: Pick<BoardCardDetail, 'trackedSessionFilters'>;
+}) {
+  if (!card.trackedSessionFilters?.length) return null;
+  return (
+    <section aria-label="Tracked session" className="flex flex-col gap-2">
+      <SectionHeader title="Tracked session" headingLevel={3} />
+      <FilterBreakdown filters={card.trackedSessionFilters} />
+    </section>
+  );
 }
 
 function Links({ card }: { card: BoardCardDetail }) {
@@ -1097,8 +1119,10 @@ export function CardDetailBody({
       ) : null}
       {canOperate && waitsFor && (canRun(card) || canRetry(card)) ? (
         <p id="board-run-waits" className="-mt-3 text-xs text-ink-3">
-          {waitsFor}. Run opens once every card it depends on has a ready pull
-          request (Finished) or is accepted.
+          {waitsFor}.{' '}
+          {openDependencies(card.dependsOn ?? []).length > 0
+            ? 'Run opens once every card it depends on has a ready pull request (Finished) or is accepted.'
+            : 'Run opens once all but one of them are merged.'}
         </p>
       ) : null}
       {canOperate && offer?.reason ? (
@@ -1333,7 +1357,8 @@ export function CardDetailBody({
             setKind(BOARD_CARD_KINDS.find((k) => k === e.target.value) ?? kind)
           }
         >
-          {BOARD_CARD_KINDS.map((k) => (
+          {/* C-503: an analysis card stays one; a work card never becomes one here. */}
+          {(kind === 'analysis' ? [kind] : WORK_CARD_KINDS).map((k) => (
             <option key={k} value={k}>
               {KIND_LABEL[k]}
             </option>
@@ -1344,6 +1369,14 @@ export function CardDetailBody({
             <Badge tone="neutral" label="Auto" />
           </div>
         ) : null}
+      </Field>
+      <Field label="Labels">
+        <CardLabels
+          projectId={projectId}
+          card={card}
+          canOperate={canOperate}
+          onSaved={onSaved}
+        />
       </Field>
       {fleet ? null : (
         <CardOptionToggles
@@ -1446,6 +1479,7 @@ export function CardDetailBody({
       {wide ? null : demoSection}
       {triageSection}
       {runSection}
+      <TrackedSessionFilters card={card} />
       {summarySection}
       {designSection}
       {dependenciesSection}

@@ -1,14 +1,18 @@
 import {
+  cardAcceptArgsOf,
   rememberableToolRules,
   toolUseCallOf,
   toolUseDanger,
 } from '@nautelle/shared';
 import {
   DEMO_AWAY_SESSION_ID,
+  DEMO_CARD_ACCEPTS,
   DEMO_CARDS,
   DEMO_FAILED_RUNS,
   DEMO_PROJECT_ID,
   DEMO_TEAMMATE,
+  DEMO_TERMINAL_FILTERS,
+  DEMO_TERMINAL_SESSION_ID,
   DEMO_TOOL_CALLS,
   DemoDataError,
   demoDatabaseUrl,
@@ -58,22 +62,34 @@ describe('seedDemo', () => {
     user: {
       findUnique: jest.fn().mockResolvedValue({ id: 'u1' }),
       upsert: jest.fn(),
+      createMany: jest.fn(),
     },
     runner: { upsert: jest.fn() },
     project: { upsert: jest.fn() },
     boardSettings: { upsert: jest.fn() },
     repositoryPushCheck: { upsert: jest.fn() },
     boardCard: { upsert: jest.fn().mockResolvedValue({ id: 'c1' }) },
+    boardCardDependency: { upsert: jest.fn() },
     run: { upsert: jest.fn() },
     boardCardRound: { upsert: jest.fn() },
     agentSession: { upsert: jest.fn() },
+    tokenSaverStat: { upsert: jest.fn() },
     actionRequest: { upsert: jest.fn() },
+    notification: { findFirst: jest.fn(), create: jest.fn() },
     toolUseRule: { upsert: jest.fn() },
     taskDesign: { upsert: jest.fn().mockResolvedValue({ id: 'd1' }) },
     planTurn: { upsert: jest.fn().mockResolvedValue({ id: 't1' }) },
     designRevision: { upsert: jest.fn().mockResolvedValue({ id: 'r1' }) },
     designFrame: { upsert: jest.fn() },
     boardRunQueueCard: { upsert: jest.fn() },
+    projectLabel: {
+      count: jest.fn().mockResolvedValue(0),
+      createManyAndReturn: jest.fn(({ data }: { data: { name: string }[] }) =>
+        data.map((label) => ({ id: `l-${label.name}`, name: label.name })),
+      ),
+      update: jest.fn(),
+    },
+    projectLabelPathRule: { createMany: jest.fn() },
   });
 
   it('upserts the runner, the project and every card by a fixed key', async () => {
@@ -91,6 +107,28 @@ describe('seedDemo', () => {
     for (const call of db.boardCard.upsert.mock.calls) {
       expect(call[0].update).toEqual({});
     }
+  });
+
+  it('writes the starter labels once, into a demo project without labels (C-497)', async () => {
+    const db = prisma();
+    await seedDemo(db as never, 'demo@example.com');
+    expect(db.projectLabel.createManyAndReturn).toHaveBeenCalledTimes(1);
+    expect(db.projectLabelPathRule.createMany).toHaveBeenCalledTimes(1);
+
+    const again = prisma();
+    again.projectLabel.count.mockResolvedValue(6);
+    await seedDemo(again as never, 'demo@example.com');
+    expect(again.projectLabel.createManyAndReturn).not.toHaveBeenCalled();
+  });
+
+  it('seeds enough accounts for a second page of Admin › Users (C-483)', async () => {
+    const db = prisma();
+    await seedDemo(db as never, 'demo@example.com');
+    const call = db.user.createMany.mock.calls[0][0];
+    expect(call.skipDuplicates).toBe(true);
+    expect(
+      call.data.filter((u: { status: string }) => u.status === 'active').length,
+    ).toBeGreaterThan(50);
   });
 
   it("seeds the finished card's round with its model and effort (C-359)", async () => {
@@ -128,6 +166,8 @@ describe('seedDemo', () => {
     expect(
       rounds.filter((round) => round.create.phase === 'running'),
     ).toHaveLength(1);
+    // C-417: the last card waits on the two Finished cards with open PRs.
+    expect(db.boardCardDependency.upsert).toHaveBeenCalledTimes(2);
     const queued = db.boardRunQueueCard.upsert.mock.calls.map(([arg]) => arg);
     expect(queued).toHaveLength(2);
     for (const entry of queued) {
@@ -203,15 +243,39 @@ describe('seedDemo', () => {
     expect(failed).toEqual(['card', 'steward']);
   });
 
+  it("seeds the terminal card's session and its filtered commands (C-443)", async () => {
+    const db = prisma();
+    await seedDemo(db as never, 'demo@example.com');
+    const cards = db.boardCard.upsert.mock.calls.map(([arg]) => arg.create);
+    const terminal = cards.filter((card) => card.source === 'terminal');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0].trackedSessionId).toBe(DEMO_TERMINAL_SESSION_ID);
+    const stats = db.tokenSaverStat.upsert.mock.calls.map(
+      ([arg]) => arg.create,
+    );
+    expect(stats).toHaveLength(
+      DEMO_TERMINAL_FILTERS.reduce((total, f) => total + f.commands, 0),
+    );
+    for (const stat of stats) {
+      expect(stat).toMatchObject({
+        sessionId: DEMO_TERMINAL_SESSION_ID,
+        runKind: 'manual',
+        projectId: DEMO_PROJECT_ID,
+      });
+    }
+  });
+
   it('seeds an away session waiting on tool calls and a project rule (C-401)', async () => {
     const db = prisma();
     await seedDemo(db as never, 'demo@example.com');
     const [project] = db.project.upsert.mock.calls[0];
     expect(project.create.toolUseTimeoutMinutes).toBe(240);
-    expect(db.agentSession.upsert).toHaveBeenCalledTimes(1);
-    const requests = db.actionRequest.upsert.mock.calls.map(
-      ([args]) => args.create,
+    expect(db.agentSession.upsert).toHaveBeenCalledTimes(
+      1 + DEMO_CARDS.filter((card) => card.terminal).length,
     );
+    const requests = db.actionRequest.upsert.mock.calls
+      .map(([args]) => args.create)
+      .filter((request) => request.kind === 'tool_use');
     expect(requests).toHaveLength(DEMO_TOOL_CALLS.length);
     for (const request of requests) {
       expect(request).toMatchObject({
@@ -235,6 +299,28 @@ describe('seedDemo', () => {
     expect(secretCall && toolUseDanger(secretCall)?.kind).toBe('secret_read');
     const [rule] = db.toolUseRule.upsert.mock.calls[0];
     expect(rule.create).toMatchObject({ scope: 'project', toolName: 'Bash' });
+  });
+
+  it('seeds a pending accept pinned to a head and one that failed head_moved (C-416)', async () => {
+    const db = prisma();
+    await seedDemo(db as never, 'demo@example.com');
+    const accepts = db.actionRequest.upsert.mock.calls
+      .map(([args]) => args.create)
+      .filter((request) => request.kind === 'card_accept');
+    expect(accepts).toHaveLength(DEMO_CARD_ACCEPTS.length);
+    for (const request of accepts) {
+      expect(cardAcceptArgsOf(request)).toMatchObject({
+        card: 7,
+        merge: true,
+        prNumber: 43,
+      });
+    }
+    const [pending, failed] = accepts;
+    expect(pending.status).toBeUndefined();
+    expect(failed).toMatchObject({
+      status: 'failed',
+      result: { error: 'head_moved', headSha: pending.args.headSha },
+    });
   });
 
   it('seeds a card whose design waits for approval (C-394)', async () => {

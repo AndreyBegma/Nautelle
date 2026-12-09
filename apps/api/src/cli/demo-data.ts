@@ -5,6 +5,8 @@ import {
 import type { BoardColumn, CardEffort, PrismaClient } from '@prisma/client';
 import { hashPassword } from '../auth/password';
 import { generateToken } from '../auth/tokens';
+import { writeStarterLabels } from '../board/starter-labels';
+import { actionRequestLink } from '../local/action-request-mapper';
 
 /**
  * The database a demo recording runs on (C-383, ADR-0090): `agentdock_demo`,
@@ -73,6 +75,13 @@ export const DEMO_CARDS: ReadonlyArray<{
   needsPerson?: CardNeedsPersonReason;
   /** C-394: a design drawn and waiting for approval, with one frame. */
   design?: true;
+  /**
+   * C-443: tracked from a person's own terminal session, whose token-saver
+   * rows (`DEMO_TERMINAL_FILTERS`) are the card's saving.
+   */
+  terminal?: true;
+  /** C-417: the card runs after these cards, by number. */
+  dependsOn?: readonly number[];
 }> = [
   {
     title: 'Export the activity feed as CSV',
@@ -134,6 +143,35 @@ export const DEMO_CARDS: ReadonlyArray<{
     kind: 'feature',
     design: true,
   },
+  {
+    // C-417: both dependencies are Finished with an open PR, so Run is
+    // blocked until one of them is merged.
+    title: 'Gift cards on the order history page',
+    column: 'todo',
+    kind: 'feature',
+    dependsOn: [7, 8],
+  },
+  {
+    title: 'Tune the retry backoff',
+    column: 'in_progress',
+    kind: 'feature',
+    terminal: true,
+  },
+];
+
+/** C-443: the manual Claude session the terminal card of the demo Board tracks. */
+export const DEMO_TERMINAL_SESSION_ID = 'demo-session-terminal';
+
+/** C-443: what that session's filtered commands kept, by filter (bytes). */
+export const DEMO_TERMINAL_FILTERS: ReadonlyArray<{
+  filter: string;
+  commands: number;
+  rawBytes: number;
+  keptBytes: number;
+}> = [
+  { filter: 'js/jest', commands: 3, rawBytes: 48_000, keptBytes: 4_800 },
+  { filter: 'ops/git', commands: 4, rawBytes: 20_000, keptBytes: 6_000 },
+  { filter: 'js/tsc', commands: 2, rawBytes: 9_000, keptBytes: 3_000 },
 ];
 
 const DEMO_DESIGN_FRAME_HTML =
@@ -197,6 +235,32 @@ export const DEMO_TOOL_CALLS: ReadonlyArray<{
 ];
 
 /**
+ * C-416: a session asks to accept the card with PR #43 and merge it, pinned
+ * to the head it had then; an earlier request for it failed because the PR
+ * moved before it was approved.
+ */
+export const DEMO_CARD_ACCEPTS: ReadonlyArray<{
+  id: string;
+  /** Its head when the request was filed; the failed one's is older. */
+  headSha: string;
+  /** The approval found the PR at this head instead and merged nothing. */
+  movedTo?: string;
+  minutesAgo: number;
+}> = [
+  {
+    id: 'demo-action-accept',
+    headSha: '4f2c9e1b7a3d5e8f0c6b2a9d1e4f7c3b5a8d0e2f',
+    minutesAgo: 2,
+  },
+  {
+    id: 'demo-action-accept-moved',
+    headSha: '9a1b3c5d7e9f1a2b4c6d8e0f2a4b6c8d0e2f4a6b',
+    movedTo: '4f2c9e1b7a3d5e8f0c6b2a9d1e4f7c3b5a8d0e2f',
+    minutesAgo: 25,
+  },
+];
+
+/**
  * C-402: an active operator besides the admin, so Admin › Users has someone
  * to give a reset link. Their password is random and never shown: they can
  * get in only through such a link.
@@ -206,6 +270,87 @@ export const DEMO_TEAMMATE = {
   email: 'sam@acme.example',
   name: 'Sam Rivera',
 } as const;
+
+/**
+ * C-483: enough further accounts that Admin › Users has a second page: active
+ * ones, a few registrations waiting for approval and one disabled account.
+ */
+export const DEMO_EXTRA_USERS: ReadonlyArray<{
+  id: string;
+  email: string;
+  name: string;
+  status: 'active' | 'pending' | 'disabled';
+}> = [
+  ...Array.from({ length: 60 }, (_, i) => ({
+    id: `demo-user-member-${String(i + 1).padStart(2, '0')}`,
+    email: `member${String(i + 1).padStart(2, '0')}@acme.example`,
+    name: `Member ${String(i + 1).padStart(2, '0')}`,
+    status: 'active' as const,
+  })),
+  ...[1, 2, 3].map((n) => ({
+    id: `demo-user-waiting-${n}`,
+    email: `waiting${n}@acme.example`,
+    name: `Waiting ${n}`,
+    status: 'pending' as const,
+  })),
+  {
+    id: 'demo-user-gone',
+    email: 'gone@acme.example',
+    name: 'Gone Fishing',
+    status: 'disabled',
+  },
+];
+
+/**
+ * C-443: the terminal card's session and its token-saver rows, each stored the
+ * way the runner reports a manual session's filtered commands.
+ */
+const seedTerminalSession = async (
+  prisma: Pick<PrismaClient, 'agentSession' | 'tokenSaverStat'>,
+  ownerId: string,
+  now: Date,
+): Promise<void> => {
+  await prisma.agentSession.upsert({
+    where: { id: DEMO_TERMINAL_SESSION_ID },
+    update: {},
+    create: {
+      id: DEMO_TERMINAL_SESSION_ID,
+      runnerId: DEMO_RUNNER_ID,
+      runtime: 'claude',
+      externalId: '0000c443-0000-4000-8000-000000000001',
+      projectId: DEMO_PROJECT_ID,
+      cwd: '/srv/demo/acme-shop',
+      gitBranch: 'tune-retry-backoff',
+      title: 'Tune the retry backoff',
+      origin: 'manual',
+      ownerId,
+      startedAt: new Date(now.getTime() - 45 * 60_000),
+      lastEventAt: now,
+    },
+  });
+  for (const stat of DEMO_TERMINAL_FILTERS) {
+    for (let command = 1; command <= stat.commands; command += 1) {
+      const id = `demo-stat-terminal-${stat.filter.replace('/', '-')}-${command}`;
+      await prisma.tokenSaverStat.upsert({
+        where: { id },
+        update: {},
+        create: {
+          id,
+          projectId: DEMO_PROJECT_ID,
+          runKind: 'manual',
+          filter: stat.filter,
+          rawBytes: Math.round(stat.rawBytes / stat.commands),
+          keptBytes: Math.round(stat.keptBytes / stat.commands),
+          bypassed: false,
+          passedThrough: false,
+          createdAt: new Date(now.getTime() - (30 - command) * 60_000),
+          sessionId: DEMO_TERMINAL_SESSION_ID,
+          sessionExternalId: '0000c443-0000-4000-8000-000000000001',
+        },
+      });
+    }
+  }
+};
 
 /**
  * Seeds the demo project and its cards for the admin `adminEmail`, who must
@@ -221,16 +366,21 @@ export const seedDemo = async (
     | 'boardSettings'
     | 'repositoryPushCheck'
     | 'boardCard'
+    | 'boardCardDependency'
     | 'run'
     | 'boardCardRound'
     | 'agentSession'
+    | 'tokenSaverStat'
     | 'actionRequest'
+    | 'notification'
     | 'toolUseRule'
     | 'boardRunQueueCard'
     | 'taskDesign'
     | 'planTurn'
     | 'designRevision'
     | 'designFrame'
+    | 'projectLabel'
+    | 'projectLabelPathRule'
   >,
   adminEmail: string,
 ): Promise<{ projectId: string; cards: number }> => {
@@ -250,6 +400,20 @@ export const seedDemo = async (
       approvedById: admin.id,
       approvedAt: now,
     },
+  });
+  const extraHash = await hashPassword(generateToken());
+  await prisma.user.createMany({
+    data: DEMO_EXTRA_USERS.map((user, i) => ({
+      ...user,
+      passwordHash: extraHash,
+      role: 'viewer' as const,
+      // Older than the teammate, so Sam stays on the first page (newest first).
+      createdAt: new Date(now.getTime() - (DEMO_EXTRA_USERS.length - i) * 1000),
+      ...(user.status === 'pending'
+        ? {}
+        : { approvedById: admin.id, approvedAt: now }),
+    })),
+    skipDuplicates: true,
   });
   await prisma.runner.upsert({
     where: { id: DEMO_RUNNER_ID },
@@ -284,6 +448,14 @@ export const seedDemo = async (
       members: { create: { userId: admin.id, addedById: admin.id } },
     },
   });
+  // C-497: the starter labels, as a connected project gets them.
+  if (
+    (await prisma.projectLabel.count({
+      where: { projectId: DEMO_PROJECT_ID },
+    })) === 0
+  ) {
+    await writeStarterLabels(prisma, DEMO_PROJECT_ID);
+  }
   // C-395: the push check Ready to run reads (C-396 keeps it per runner and path).
   await prisma.repositoryPushCheck.upsert({
     where: {
@@ -308,8 +480,12 @@ export const seedDemo = async (
     create: { projectId: DEMO_PROJECT_ID, maxRunning: DEMO_MAX_RUNNING },
   });
 
+  const cardIds = new Map<number, string>();
   for (const [index, card] of DEMO_CARDS.entries()) {
     const number = index + 1;
+    if (card.terminal) {
+      await seedTerminalSession(prisma, admin.id, now);
+    }
     const created = await prisma.boardCard.upsert({
       where: { projectId_number: { projectId: DEMO_PROJECT_ID, number } },
       update: {},
@@ -328,6 +504,12 @@ export const seedDemo = async (
         createdById: admin.id,
         movedById: admin.id,
         movedAt: now,
+        ...(card.terminal
+          ? {
+              source: 'terminal' as const,
+              trackedSessionId: DEMO_TERMINAL_SESSION_ID,
+            }
+          : {}),
         // C-399: a paused card keeps its worktree branch and its session.
         ...(card.round?.paused
           ? {
@@ -357,6 +539,7 @@ export const seedDemo = async (
           : { needsPerson: true, needsPersonReason: card.needsPerson }),
       },
     });
+    cardIds.set(number, created.id);
     if (card.design) {
       const runId = `demo-run-design-${number}`;
       const drawnAt = new Date(now.getTime() - 10 * 60_000);
@@ -564,6 +747,70 @@ export const seedDemo = async (
       },
     });
   }
+  // C-469: the bell's action-request item, which opens the Inbox.
+  const bellRequest = DEMO_TOOL_CALLS[0];
+  const bellLink = actionRequestLink(DEMO_PROJECT_ID, bellRequest.id);
+  if (
+    !(await prisma.notification.findFirst({
+      where: { userId: admin.id, link: bellLink },
+      select: { id: true },
+    }))
+  ) {
+    await prisma.notification.create({
+      data: {
+        userId: admin.id,
+        kind: 'action.requested',
+        projectId: DEMO_PROJECT_ID,
+        runnerId: DEMO_RUNNER_ID,
+        title: `A session asks to use ${bellRequest.toolName}`,
+        body: `Allow ${bellRequest.toolName} in an unattended Claude Code session`,
+        link: bellLink,
+        firstAt: now,
+        lastAt: now,
+      },
+    });
+  }
+  // C-416: the card with PR #43, accepted and merged at a pinned head.
+  const accepted = DEMO_CARDS.findIndex((card) => card.openPr?.number === 43);
+  const acceptCard = DEMO_CARDS[accepted];
+  for (const request of DEMO_CARD_ACCEPTS) {
+    const at = new Date(now.getTime() - request.minutesAgo * 60_000);
+    await prisma.actionRequest.upsert({
+      where: { id: request.id },
+      update: {},
+      create: {
+        id: request.id,
+        projectId: DEMO_PROJECT_ID,
+        runnerId: DEMO_RUNNER_ID,
+        sessionId: DEMO_AWAY_SESSION_ID,
+        requestedById: admin.id,
+        kind: 'card_accept',
+        summary: `C-${accepted + 1} is green and reviewed; accept it and merge the pull request.`,
+        args: {
+          card: accepted + 1,
+          merge: true,
+          title: acceptCard.title,
+          prNumber: 43,
+          prUrl: 'https://github.com/acme/shop/pull/43',
+          headSha: request.headSha,
+        },
+        createdAt: at,
+        expiresAt: new Date(at.getTime() + 24 * 60 * 60_000),
+        ...(request.movedTo
+          ? {
+              status: 'failed' as const,
+              decidedById: admin.id,
+              decidedAt: new Date(at.getTime() + 5 * 60_000),
+              result: {
+                error: 'head_moved',
+                message: `The head of #43 moved to ${request.movedTo.slice(0, 7)} after the request; nothing was merged — ask again`,
+                headSha: request.movedTo,
+              },
+            }
+          : {}),
+      },
+    });
+  }
   await prisma.toolUseRule.upsert({
     where: { id: 'demo-rule-lint' },
     update: {},
@@ -579,5 +826,17 @@ export const seedDemo = async (
       createdAt: new Date(now.getTime() - 2 * 24 * 60 * 60_000),
     },
   });
+  for (const [index, card] of DEMO_CARDS.entries()) {
+    for (const dependsOn of card.dependsOn ?? []) {
+      const cardId = cardIds.get(index + 1);
+      const dependsOnId = cardIds.get(dependsOn);
+      if (!cardId || !dependsOnId) continue;
+      await prisma.boardCardDependency.upsert({
+        where: { cardId_dependsOnId: { cardId, dependsOnId } },
+        update: {},
+        create: { cardId, dependsOnId },
+      });
+    }
+  }
   return { projectId: DEMO_PROJECT_ID, cards: DEMO_CARDS.length };
 };

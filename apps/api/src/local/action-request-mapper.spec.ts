@@ -1,6 +1,8 @@
 import type { ActionRequest } from '@prisma/client';
 import {
   actionRequestBody,
+  actionRequestIdOfLink,
+  actionRequestLink,
   actionRequestTitle,
   toActionRequestView,
 } from './action-request-mapper';
@@ -102,11 +104,53 @@ describe('action-request mapper (#845 card_accept)', () => {
     ).toBe('https://github.com/acme/widget/pull/77 · and merge #77 · Green.');
   });
 
+  it('C-416: names the bound head and links its diff', () => {
+    const head = '0b6445a'.padEnd(40, 'f');
+    expect(
+      actionRequestBody(
+        'card_accept',
+        { ...CARD_ARGS, merge: true, headSha: head },
+        'Green.',
+      ),
+    ).toBe(
+      `https://github.com/acme/widget/pull/77/files/${head} · and merge #77 at 0b6445a · Green.`,
+    );
+  });
+
   it('says nothing of a PR the card has not, and falls back on unbound args', () => {
     const noPr = { ...CARD_ARGS, merge: true, prNumber: null, prUrl: null };
     expect(actionRequestBody('card_accept', noPr, 'Done.')).toBe('Done.');
     expect(actionRequestTitle('card_accept', { card: 42 })).toBe(
       'A session asks to accept a card',
     );
+  });
+});
+
+describe('action-request notification link (C-469)', () => {
+  it('links to the Inbox filtered to permissions', () => {
+    expect(actionRequestLink('p1', 'ar_1')).toBe(
+      '/inbox?kind=permission&actionRequest=ar_1',
+    );
+  });
+
+  it('reads the id back from the new form and both stored old forms', () => {
+    for (const link of [
+      '/inbox?kind=permission&actionRequest=ar_1',
+      '/projects/p1/queue?tab=approvals&actionRequest=ar_1',
+      '/projects/p1/approvals?actionRequest=ar_1',
+    ]) {
+      expect(actionRequestIdOfLink(link)).toBe('ar_1');
+    }
+  });
+
+  it('reads nothing from any other link', () => {
+    for (const link of [
+      '/inbox?kind=merge&actionRequest=ar_1',
+      '/inbox?kind=permission',
+      '/projects/p1/fleet',
+      null,
+    ]) {
+      expect(actionRequestIdOfLink(link)).toBeNull();
+    }
   });
 });

@@ -38,11 +38,13 @@ import type {
   TokenSavedView,
   TokenSaverFilterSavings,
 } from '../token-saver/contracts';
+import type { CardAnalysisView } from './analysis';
 import type {
   CaptureModel,
   CaptureSkipReason,
   CaptureStatus,
 } from './capture-limits';
+import type { CardLabelView } from './labels';
 import type { BoardMoveRefusal } from './moves';
 import type { CardCiCheck } from './shipping';
 import type { BoardStackView, CardStackRef } from './stacks';
@@ -209,6 +211,11 @@ export interface BoardCardView {
   kind: BoardCardKind;
   /** #271 D9: `auto` while the model may still set kind ("Auto" badge). */
   kindSource: CardKindSource;
+  /**
+   * C-497 (ADR-0125): the card's labels in label position order; a label a
+   * person removed is left out. `label` above is `C-<n>`.
+   */
+  labels: CardLabelView[];
   /** #833 D8: the design template key; `null` until the normalizer chose (`page` applies). */
   designTemplate?: string | null;
   /** #833 D8: `auto` while the normalizer may still choose it. */
@@ -416,19 +423,28 @@ export interface CardDependencyRef {
   label: string;
   /** Open while not `finished` or `completed` (#638). */
   column: BoardColumn;
+  /**
+   * C-417: its work is in the project base (merged into it, or accepted with
+   * no open PR). A card branches from at most one dependency that has not.
+   */
+  landed: boolean;
 }
 
 /**
  * #443: a To Do card with dependencies is `ready` once every one is
  * satisfied — in Finished or Completed (#638) — `waiting` while one is open.
+ * C-417: `blocked` when every one is satisfied but more than one has not
+ * landed; Run would be refused `dependencies_unmerged` (ADR-0065).
  */
 export interface CardReadiness {
-  state: 'ready' | 'waiting';
+  state: 'ready' | 'waiting' | 'blocked';
   /** Dependencies in Finished or Completed. */
   satisfied: number;
   total: number;
   /** The open ones, in number order: "Waits for C-84". */
   open: CardDependencyRef[];
+  /** C-417: the satisfied ones not landed, in number order; empty unless `blocked`. */
+  unmerged: CardDependencyRef[];
 }
 
 /** #337 D8: one dependency as the card sheet lists it. */
@@ -717,6 +733,13 @@ export interface BoardCardDetail extends BoardCardView {
    */
   sessionModel?: string | null;
   sessionEffort?: CardEffort | null;
+  /**
+   * C-443: the per-filter breakdown of the tracked session's saving — the
+   * figure `tokenSaved` counts for a terminal card, which has no round to
+   * list it on — most saved first. Empty when the card has no tracked
+   * session or nothing of it was filtered; absent reads as empty.
+   */
+  trackedSessionFilters?: TokenSaverFilterSavings[];
   createdBy: BoardUserRef | null;
   movedBy: BoardUserRef | null;
   completedBy: BoardUserRef | null;
@@ -735,6 +758,21 @@ export interface BoardCardDetail extends BoardCardView {
    * own carry its `roundId`.
    */
   attachments: AttachmentView[];
+  /**
+   * C-503 (ADR-0126): an analysis card's report and proposed cards; `null`
+   * for every other kind.
+   */
+  analysis: CardAnalysisView | null;
+  /** C-503: the analysis card this card was created from; else `null`. */
+  origin: { number: number; title: string } | null;
+}
+
+/** C-506: the cards Create selected made, and the links it left out. */
+export interface CreateCardProposalsResponse {
+  created: { number: number; title: string }[];
+  /** `[position, dependsOn]` pairs whose other end was not selected. */
+  droppedLinks: [number, number][];
+  card: BoardCardDetail;
 }
 
 /** #359 D8: one PR of a card, as the card sheet lists it. */
@@ -800,6 +838,11 @@ export interface CreateBoardCardRequest {
    * 422 `attachment_error` `not_claimable`.
    */
   attachmentIds?: string[];
+  /**
+   * C-497: labels of the project, written as the person's; at most
+   * `LABELS_PER_CARD_MAX`. With any, the model suggests none.
+   */
+  labelIds?: string[];
 }
 
 /**
@@ -939,6 +982,10 @@ export interface UpdateBoardSettingsRequest {
   backgroundStallMinutes?: number;
   /** #845 D4. Absent keeps the stored value. */
   cardMergePolicy?: CardMergePolicy;
+  /** C-497: the model suggests labels for a new card. Absent keeps the stored value. */
+  labelSuggest?: boolean;
+  /** C-497: path rules label a card from its changed files. Absent keeps the stored value. */
+  labelPaths?: boolean;
 }
 
 /**
@@ -1083,6 +1130,22 @@ export const BOARD_ERROR = {
   stackDesignNotApproved: 'stack_design_not_approved',
   /** 409 (#480): the stack change is not allowed — `message` says why. */
   stackRefused: 'stack_refused',
+  /** 409 (C-497): another label of the project has the name. */
+  labelNameTaken: 'label_name_taken',
+  /** 422 (C-497): a label id that is no label of this project. */
+  labelUnknown: 'label_unknown',
+  /** 422 (C-497): a limit of `labels.ts` — labels per project or card, rules per project. */
+  labelLimit: 'label_limit',
+  /** 422 (C-497): a path rule's pattern is refused (`labelPatternProblem`). */
+  patternInvalid: 'pattern_invalid',
+  /** 409 (C-506): Create selected or Complete without cards on a card that is no analysis card. */
+  notAnalysis: 'not_analysis',
+  /** 409 (C-506): the `roundId` is not the round whose proposals are open. */
+  proposalsStale: 'proposals_stale',
+  /** 409 (C-506): a position is no `pending` proposal of the round — already decided or unknown. */
+  proposalsDecided: 'proposals_decided',
+  /** 422 (C-506): a `task` proposal while the project has no `task` card kind. */
+  kindUnavailable: 'kind_unavailable',
 } as const;
 export type BoardErrorCode = (typeof BOARD_ERROR)[keyof typeof BOARD_ERROR];
 
@@ -1113,6 +1176,12 @@ export interface BoardErrorBody {
   dependencies?: CardDependencyRef[];
   /** `stack_refused` of a grouping (#588): the cards that cannot join, by number. */
   cards?: number[];
+  /**
+   * `merge_failed` with reason `head_changed` (C-415): the PR's head now,
+   * and its diff at that head — what the person reviews before accepting it.
+   */
+  headSha?: string;
+  diffUrl?: string;
 }
 
 /**

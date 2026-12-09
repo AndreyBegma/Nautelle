@@ -9,6 +9,7 @@ import { techniqueFlagsSchema } from '../../token-economy/techniques';
 import { tokenSaverConfigSchema } from '../../token-saver/contracts';
 import {
   cardBranchSchema,
+  changedPathsSchema,
   hasCardBranchPrefix,
   protectedPathsSchema,
 } from '../branch-policy';
@@ -64,6 +65,8 @@ export const CARD_TIMEOUTS_MS = {
   reviewStop: 30_000,
   /** #884: `gh api` once, and again without inline comments. */
   reviewPublish: 60_000,
+  /** C-457: fetch the base, and the two heads when missing; then local reads. */
+  headDelta: 90_000,
 } as const;
 
 /** `card.run` prompt: one argv element read from `launch.json`, never a shell string (D5). */
@@ -273,12 +276,33 @@ export const cardRunArgsSchema = z
      * only to a runner that advertises `cardDemo`.
      */
     demo: z.literal(true).optional(),
+    /**
+     * C-503 (ADR-0126): an analysis card's round — read-only. The runner
+     * launches it with deny rules for writes, on a detached worktree, without
+     * push or PR commands, and its daemon guard reports a write. Never with
+     * `pullRequest`, `newBranch`, `startBranch` or `demo`. Sent only to a
+     * runner that advertises `cardReadOnly`.
+     */
+    readOnly: z.literal(true).optional(),
   })
   .refine(
     (a) =>
       new Set((a.files ?? []).map((f) => f.path)).size ===
       (a.files ?? []).length,
     { message: 'file paths must be distinct', path: ['files'] },
+  )
+  .refine(
+    (a) =>
+      a.readOnly !== true ||
+      (a.pullRequest === undefined &&
+        a.newBranch === undefined &&
+        a.startBranch === undefined &&
+        a.demo === undefined),
+    {
+      message:
+        'a read-only round takes no pullRequest, newBranch, startBranch or demo',
+      path: ['readOnly'],
+    },
   )
   .refine((a) => a.startBranch === undefined || a.startBranch !== a.branch, {
     message: 'startBranch must differ from branch',
@@ -419,6 +443,12 @@ export const cardCollectResultSchema = z
      */
     protectedPaths: protectedPathsSchema.optional(),
     /**
+     * C-501: every path the pushed branch changes against `origin/<base>`,
+     * sorted, at most `CHANGED_PATHS_MAX`; the API labels the card from it.
+     * Absent when nothing was pushed, or from a runner older than the field.
+     */
+    changedPaths: changedPathsSchema.optional(),
+    /**
      * #837: the commit this collect pushed, now the PR's head — the round it
      * follows records it. Absent when nothing was pushed, or from a runner
      * older than the field.
@@ -541,6 +571,11 @@ export const cardMergeFailureSchema = z.object({
   merged: z.literal(false),
   error: cardMergeFailReasonSchema,
   message: z.string().max(500),
+  /**
+   * C-415: with `head_changed`, the PR's head now. Absent — a runner older
+   * than the field, or a head that moved during `gh pr merge` — is unknown.
+   */
+  headSha: headShaSchema.optional(),
 });
 export type CardMergeFailure = z.infer<typeof cardMergeFailureSchema>;
 
@@ -1088,3 +1123,70 @@ export const cardReviewCommands = {
 } as const satisfies Record<string, CommandDefinition>;
 
 export type CardReviewCommandName = keyof typeof cardReviewCommands;
+
+// card.headDelta
+
+/**
+ * C-457 (ADR-0001, ADR-0010, advertised per ADR-0023): whether the head `to`
+ * of a card PR only merges the base into an earlier head `from`, cleanly — the
+ * fact a review step or a demo of `from` carries over to `to` on. `to` is one
+ * when it has exactly two parents, one of them `from` and the other in
+ * `origin/<base>`, and its tree is the tree `git merge-tree --write-tree`
+ * makes of the two. A hand-resolved conflict or any extra edit is not one.
+ *
+ * Read-only on the repository: the runner fetches `base`, and `from` and `to`
+ * when it lacks them, then reads commits — no checkout, no worktree.
+ */
+export const cardHeadDeltaArgsSchema = z.strictObject({
+  ...cardTarget,
+  root: absolutePathSchema,
+  /** The earlier head. */
+  from: headShaSchema,
+  /** The newer head. */
+  to: headShaSchema,
+  /** The branch the PR goes into — the project base. */
+  base: gitRefSchema,
+});
+export type CardHeadDeltaArgs = z.infer<typeof cardHeadDeltaArgsSchema>;
+
+/**
+ * Why `to` is not a base merge of `from`: `not_a_merge` — not exactly two
+ * parents; `parent_mismatch` — neither parent is `from`; `not_on_base` — the
+ * other parent is not in `origin/<base>`; `tree_differs` — its tree is not the
+ * clean merge's (a conflict resolved by hand, or an extra edit);
+ * `unknown_commit` — `from` or `to` could not be fetched; `git_too_old` — git
+ * has no `merge-tree --write-tree` (2.38).
+ */
+export const cardHeadDeltaReasonSchema = z.enum([
+  'not_a_merge',
+  'parent_mismatch',
+  'not_on_base',
+  'tree_differs',
+  'unknown_commit',
+  'git_too_old',
+]);
+export type CardHeadDeltaReason = z.infer<typeof cardHeadDeltaReasonSchema>;
+
+export const cardHeadDeltaResultSchema = z.discriminatedUnion('baseMerge', [
+  z.object({ baseMerge: z.literal(true) }),
+  z.object({
+    baseMerge: z.literal(false),
+    reason: cardHeadDeltaReasonSchema,
+  }),
+]);
+export type CardHeadDeltaResult = z.infer<typeof cardHeadDeltaResultSchema>;
+
+/**
+ * C-457: `card.headDelta`, an operator command, in the `commands` allowlist
+ * beside the review commands.
+ */
+export const cardHeadDeltaCommands = {
+  'card.headDelta': {
+    args: cardHeadDeltaArgsSchema,
+    result: cardHeadDeltaResultSchema,
+    minRole: 'operator',
+    timeoutMs: CARD_TIMEOUTS_MS.headDelta,
+  },
+} as const satisfies Record<string, CommandDefinition>;
+
+export type CardHeadDeltaCommandName = keyof typeof cardHeadDeltaCommands;
